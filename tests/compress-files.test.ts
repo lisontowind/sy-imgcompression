@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { JobManager, DEFAULT_COMPRESSION } from "../src/core/jobs";
 import { BACKUP_ROOT } from "../src/core/compress-files";
-import { AssetIdentity, CompressionOptions, CompressionResult, DocumentAssets, Journal, Kernel } from "../src/types";
+import { AssetIdentity, CompressionOptions, CompressionResult, DocumentAssets, Journal, Kernel, UserError } from "../src/types";
 import { png } from "./fixtures";
 
 function sourcePng(): ArrayBuffer { const bytes = new Uint8Array(200); bytes.set(new Uint8Array(png())); return bytes.buffer; }
@@ -32,6 +32,46 @@ describe("image compression without workspace scans", () => {
     await manager.preview(document.assets[0], { ...DEFAULT_COMPRESSION, format: "webp" });
     expect(compressor.compress.mock.calls[0]?.[1]).toMatchObject({ format: "webp" });
     expect(files.size).toBe(1); expect(post).not.toHaveBeenCalled();
+  });
+  it("reuses the latest matching preview and still encodes a different file with the same bytes", async () => {
+    const { manager, document, compressor, files } = setup(2);
+    const asset = document.assets[1];
+    const { result } = await manager.preview(asset, DEFAULT_COMPRESSION);
+    const job = await manager.run(document, "compress", { ...DEFAULT_COMPRESSION });
+    expect(job.items.map(item => item.state)).toEqual(["completed", "completed"]);
+    expect(compressor.compress).toHaveBeenCalledTimes(2);
+    expect(files.get(asset.diskPath)).toEqual(result.bytes);
+    expect(files.get(job.items[1].backupDiskPath!)).toEqual(sourcePng());
+  });
+  it("encodes again when the effective per-image parameters changed", async () => {
+    const { manager, document, compressor } = setup();
+    const [asset] = document.assets;
+    const options: CompressionOptions = { ...DEFAULT_COMPRESSION, resize: { mode: "percent", value: 50 } };
+    await manager.preview(asset, options);
+    const changed = { ...options, resize: { mode: "percent", value: 75 } } satisfies CompressionOptions;
+    await manager.run(document, "compress", DEFAULT_COMPRESSION, new Map([[asset.path, changed]]));
+    expect(compressor.compress).toHaveBeenCalledTimes(2);
+    expect(compressor.compress.mock.lastCall?.[1]).toEqual(changed);
+  });
+  it("detects a same-size source change after preview before reusing its output", async () => {
+    const { manager, document, compressor, files } = setup();
+    const [asset] = document.assets;
+    await manager.preview(asset, DEFAULT_COMPRESSION);
+    const changed = sourcePng(); new Uint8Array(changed)[changed.byteLength - 1] = 1;
+    files.set(asset.diskPath, changed);
+    const job = await manager.run(document, "compress", DEFAULT_COMPRESSION);
+    expect(job.items[0]).toMatchObject({ state: "skipped", error: "sourceChanged" });
+    expect(compressor.compress).toHaveBeenCalledOnce();
+    expect(files.get(asset.diskPath)).toEqual(changed);
+    expect(files.size).toBe(1);
+  });
+  it("does not keep an encoded preview that exceeds the cache limit", async () => {
+    const { manager, document, compressor, output } = setup();
+    compressor.compress.mockResolvedValueOnce({ ...output, bytes: new ArrayBuffer(16 * 1024 * 1024 + 1) });
+    await manager.preview(document.assets[0], DEFAULT_COMPRESSION);
+    const job = await manager.run(document, "compress", DEFAULT_COMPRESSION);
+    expect(compressor.compress).toHaveBeenCalledTimes(2);
+    expect(job.items[0].state).toBe("completed");
   });
   it.each([1, 118])("compresses and restores %i images at their original paths without reference APIs", async count => {
     const { manager, document, files, post, compressor, snapshots } = setup(count);
@@ -70,11 +110,35 @@ describe("image compression without workspace scans", () => {
     await expect(manager.run(document, "compress", DEFAULT_COMPRESSION)).rejects.toThrow("writeVerificationFailed");
     expect(files.get(document.assets[0].diskPath)).toEqual(sourcePng());
   });
-  it("stops when the original changes while its backup is being written", async () => {
-    const { manager, document, kernel, files } = setup(); const put = kernel.putFile;
-    kernel.putFile = async (path, bytes) => { await put(path, bytes); if (path.startsWith(BACKUP_ROOT)) files.set(document.assets[0].diskPath, png(8, 8)); };
-    await expect(manager.run(document, "compress", DEFAULT_COMPRESSION)).rejects.toThrow("sourceChanged");
-    expect(files.get(document.assets[0].diskPath)).toEqual(png(8, 8));
+  it.each(["sourceChanged", "readFailed"])("skips a source with %s during preparation and flushes the other images", async reason => {
+    const { manager, document, kernel, files, snapshots } = setup(3);
+    const [, problem] = document.assets;
+    if (reason === "sourceChanged") files.set(problem.diskPath, png(8, 8));
+    else files.delete(problem.diskPath);
+    const read = kernel.readFile;
+    kernel.readFile = async (path, signal) => {
+      if (path === problem.diskPath && !files.has(path)) throw new UserError("readFailed", path);
+      return read(path, signal);
+    };
+    const job = await manager.run(document, "compress", DEFAULT_COMPRESSION);
+    expect(job.state).toBe("completed");
+    expect(job.items.map(item => item.state)).toEqual(["completed", "skipped", "completed"]);
+    expect(job.items[1]).toMatchObject({ error: reason });
+    expect(job.items[1].backupDiskPath).toBeUndefined();
+    expect(files.get(problem.diskPath)).toEqual(reason === "sourceChanged" ? png(8, 8) : undefined);
+    expect(snapshots.at(-1)?.jobs[0].items[1]).toMatchObject({ state: "skipped", error: reason });
+  });
+  it("skips a source that changes after backup and still verifies the other writes", async () => {
+    const { manager, document, kernel, files } = setup(3); const put = kernel.putFile;
+    const [, problem] = document.assets;
+    kernel.putFile = async (path, bytes) => { await put(path, bytes); if (path.startsWith(BACKUP_ROOT) && path.endsWith("-1.png")) files.set(problem.diskPath, png(8, 8)); };
+    const job = await manager.run(document, "compress", DEFAULT_COMPRESSION);
+    expect(job.items.map(item => item.state)).toEqual(["completed", "skipped", "completed"]);
+    expect(job.items[1]).toMatchObject({ error: "sourceChanged" });
+    expect(files.get(problem.diskPath)).toEqual(png(8, 8));
+    await manager.restore(job);
+    expect(job.items.map(item => item.state)).toEqual(["restored", "skipped", "restored"]);
+    expect(files.get(problem.diskPath)).toEqual(png(8, 8));
   });
   it("verifies an unknown write result and restores it without retrying compression", async () => {
     const { manager, document, kernel, files, compressor } = setup(); const put = kernel.putFile; let fail = true;

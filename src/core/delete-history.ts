@@ -4,8 +4,8 @@ import { BACKUP_ROOT } from "./compress-files";
 import { assetDiskPath, extensionOf } from "./paths";
 
 /** Only generated, job-owned backup filenames are eligible. Never use asset paths. */
-export function historyBackupPaths(job: AssetJob): string[] {
-  const result: string[] = [];
+function historyBackups(job: AssetJob): { path: string; bytes: number }[] {
+  const result: { path: string; bytes: number }[] = [];
   for (const [index, item] of job.items.entries()) {
     if (item.operation !== "replace-file") {
       if (item.backupDiskPath) throw new UserError("unsafeBackup");
@@ -19,24 +19,45 @@ export function historyBackupPaths(job: AssetJob): string[] {
     if (item.backupDiskPath && item.backupDiskPath !== expected) throw new UserError("unsafeBackup");
     // A crash before the preparation checkpoint can leave a backup without its
     // path in the log. Its generated name is still determined by the saved job.
-    result.push(expected);
+    result.push({ path: expected, bytes: item.originalSize });
   }
   return result;
 }
 
+async function readBackupDirectory(kernel: Kernel, signal?: AbortSignal): Promise<Map<string, DirectoryEntry>> {
+  let entries: DirectoryEntry[];
+  try { entries = await kernel.post<DirectoryEntry[]>("/api/file/readDir", { path: BACKUP_ROOT.slice(0, -1) }, signal); }
+  catch (error) { if (error instanceof KernelError && error.code === 404) return new Map(); throw error; }
+  if (!Array.isArray(entries)) throw new UserError("readFailed", BACKUP_ROOT);
+  return new Map(entries.map(entry => [BACKUP_ROOT + entry.name, entry]));
+}
+
+/** The kernel lists names but omits sizes. Backups are copies of the recorded original bytes. */
+export async function estimateHistoryBackups(kernel: Kernel, jobs: readonly AssetJob[], signal?: AbortSignal): Promise<Map<string, number | undefined>> {
+  if (new Set(jobs.map(job => job.id)).size !== jobs.length) throw new UserError("invalidJournal");
+  const backupsByJob = jobs.map(job => ({ id: job.id, backups: historyBackups(job) }));
+  const entries = backupsByJob.some(job => job.backups.length) ? await readBackupDirectory(kernel, signal) : new Map<string, DirectoryEntry>();
+  return new Map(backupsByJob.map(({ id, backups }) => {
+    let bytes = 0;
+    for (const backup of backups) {
+      const entry = entries.get(backup.path);
+      if (!entry) continue;
+      if (entry.isDir !== false || entry.isSymlink || !Number.isSafeInteger(backup.bytes) || backup.bytes < 0) return [id, undefined];
+      bytes += backup.bytes;
+    }
+    return [id, Number.isSafeInteger(bytes) ? bytes : undefined];
+  }));
+}
+
 /** Inspect only the plugin's backup directory, never workspace references/assets. */
 export async function planHistoryDeletion(kernel: Kernel, jobs: AssetJob[], retained: AssetJob[]): Promise<string[]> {
-  const paths = [...new Set(jobs.flatMap(historyBackupPaths))];
+  const paths = [...new Set(jobs.flatMap(job => historyBackups(job).map(backup => backup.path)))];
   const referenced = new Set(retained.flatMap(job => job.items.map(item => item.backupDiskPath).filter(Boolean)));
   if (paths.some(path => referenced.has(path))) throw new UserError("unsafeBackup");
   if (!paths.length) return [];
-  let entries: DirectoryEntry[];
-  try { entries = await kernel.post<DirectoryEntry[]>("/api/file/readDir", { path: BACKUP_ROOT.slice(0, -1) }); }
-  catch (error) { if (error instanceof KernelError && error.code === 404) return []; throw error; }
-  if (!Array.isArray(entries)) throw new UserError("readFailed", BACKUP_ROOT);
-  const names = new Map(entries.map(entry => [entry.name, entry]));
+  const entries = await readBackupDirectory(kernel);
   return paths.filter(path => {
-    const entry = names.get(path.slice(BACKUP_ROOT.length));
+    const entry = entries.get(path);
     if (!entry) return false;
     if (entry.isDir !== false || entry.isSymlink) throw new UserError("unsafeBackup", path);
     return true;

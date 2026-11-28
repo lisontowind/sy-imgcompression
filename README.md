@@ -40,10 +40,12 @@ images are compressed in place. JPEG/WebP support presets
 90/82/70 (default 82), an explicit Custom preset, and optional downscaling. Choose
 original dimensions, 75/50/25%, a custom percentage (1–100), or an advanced width,
 height or longest-edge limit. All resizing preserves aspect ratio and never enlarges.
-Each image can inherit global settings or keep independent settings; global edits do
-not overwrite overrides. Reset one or all overrides, or rescan to reset the session.
-Thumbnails open original images in child dialogs. Compression preview runs only after
-clicking Generate compression preview; changes invalidate the result. Reference dialogs
+Each image can inherit global settings or keep independent settings. Overrides survive
+global edits. A manual rescan resets them, while the refresh after quick compression
+preserves the selection and per-image settings.
+Thumbnails open original images in child dialogs. Click Generate compression preview to
+encode an image. Apply reuses the most recent preview when the original hash and settings
+match, up to 16 MiB of cached output. Reference dialogs
 list locations and embed read-only document content without changing workspace tabs.
 Closed notebooks remain closed and their references remain listed.
 Original PNG uses lossless byte
@@ -90,6 +92,8 @@ restore the affected batch. Older kernels that explicitly reject batch lookups
 retain the slower per-image workflow.
 
 Compression streams source images one at a time and releases each Worker after encoding.
+Batch compression skips images with confirmed pre-write problems and records each reason
+in task history before continuing with the remaining images.
 Prepared outputs share journal checkpoints at 128 images or 32 MiB, allowing at
 most one additional encoded image beyond the byte budget.
 Originals are backed up in `data/storage/petal/sy-imgcompression/backups/`; job
@@ -147,9 +151,11 @@ and current image hashes, and refuses to overwrite a later edit or unknown bytes
 Keep both `backups/` and `jobs.json`. Backups are not ordinary unused attachments
 and are never deleted automatically.
 
-Expand a task in Task history & recovery to choose Delete task and backups, or
-use Clear all history and backups to include older hidden records. Confirmation
-removes only the selected records and their generated files in the plugin backup
+Task history & recovery estimates total and per-task backup use from existing backup
+files and the original sizes recorded in the task log. Expand a task to choose Delete
+task and backups, or use Clear all history and backups to include older hidden records.
+The confirmation dialog rechecks existing backups and shows the estimated space to free.
+Confirming removes only the selected records and their generated files in the plugin backup
 folder. Current images, references, SiYuan data history and snapshots are retained.
 Original and output attachments in `assets` from copies, renames and older tasks remain managed by SiYuan. Legacy
 records can be removed even after unused-asset cleanup deleted their originals.

@@ -10,6 +10,8 @@
   "deleteHistory": "Delete task and backups", "clearHistory": "Clear all history and backups", "deleteHistoryTitle": "Delete task history and backups",
   "deleteHistoryConfirm": "Delete {count} task records and their plugin image backups. These tasks can no longer be restored after deletion.",
   "deleteHistoryScope": "Current images and document references are retained. Original and output attachments in assets from copies, renames and older tasks, SiYuan data history and snapshots are outside this cleanup.",
+  "backupUsageReading": "Estimating backup size…", "backupUsage": "Backups (est.): {size}", "backupUsageTotal": "Total backups (est.): {size}",
+  "deleteSpaceEstimate": "Estimated space to free: {size}",
   "deleteRecoveryWarning": "Some selected items still need recovery. Deletion discards their recovery data.",
   "confirmDeleteHistory": "Confirm deletion", "moreDeleteJobs": "{count} more tasks", "deletingBackups": "Deleting plugin backups and history…",
   "historyDeleted": "Task history and corresponding plugin backups were deleted.", "deletionPending": "Deletion incomplete", "retryDeleteHistory": "Continue deletion",

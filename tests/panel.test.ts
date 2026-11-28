@@ -65,6 +65,33 @@ it("keeps individual configuration through global changes and mode switches", as
   await click("Image renaming", root); await click("Image compression", root); expect(root.querySelectorAll(".syic-item-config")[0].textContent).toContain("Quality 55");
   await click("Restore inheritance", root); expect(root.querySelectorAll(".syic-item-config")[0].textContent).toContain("Quality 70");
 });
+it.each([false, true])("keeps selections and settings after quick compression (new path: %s)", async replace => {
+  const { root, manager } = await setup();
+  await click("Individual settings", root);
+  const settings = document.querySelector(".syic-child")!;
+  change(settings, "Quality", "55"); await click("Save settings", settings);
+  const checkboxes = () => [...root.querySelectorAll<HTMLInputElement>('tbody input[type="checkbox"]')];
+  checkboxes()[1].click();
+  const scanned = structuredClone(doc), [image] = scanned.assets;
+  const { path: oldPath, diskPath: oldDiskPath } = image;
+  if (replace) Object.assign(image, { path: "assets/result.webp", diskPath: "/data/assets/result.webp", name: "result.webp", extension: ".webp" });
+  image.size = 24;
+  vi.mocked(scanDocument).mockClear().mockResolvedValueOnce(scanned);
+  const item: AssetJob["items"][number] = { oldPath, oldDiskPath, newPath: image.path, newDiskPath: image.diskPath, state: "completed",
+    operation: replace ? undefined : "replace-file", before: [], plannedAfter: [], originalSize: 45, resultSize: 24 };
+  await panel.refreshExternal("another-document", { ...item, operation: "document-references" });
+  expect(scanDocument).not.toHaveBeenCalled();
+  await panel.refreshExternal("another-document", item);
+  expect(scanDocument).toHaveBeenCalledOnce();
+  expect(checkboxes().map(checkbox => checkbox.checked)).toEqual([true, false]);
+  expect(root.querySelector("tbody tr")?.getAttribute("data-asset-path")).toBe(image.path);
+  expect(root.querySelector(".syic-item-config")?.textContent).toContain("Quality 55");
+  expect(root.querySelector("tbody tr")?.textContent).toContain("24 B");
+  const run = vi.spyOn(manager, "run").mockResolvedValue({ ...historyJob("applied"), items: [] });
+  await click("Apply to selected attachments", root);
+  expect(run.mock.calls[0]?.[3]?.get(image.path)?.quality).toBe(55);
+  await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>(".syic-actions button")?.disabled).toBe(false));
+});
 it("marks previews stale after changing parameters without automatically encoding", async () => {
   const { root, compressor } = await setup(); await click("Preview", root); await click("Generate compression preview");
   await vi.waitFor(() => expect(document.querySelectorAll(".syic-preview img")).toHaveLength(2));
@@ -243,6 +270,22 @@ function historyJob(id: string, deleting = false): AssetJob {
     state: "completed", deleting, options: loadSettings(undefined).global.options, items: [{ oldPath: "assets/a.png", newPath: "assets/a.png",
       oldDiskPath: "/data/assets/a.png", newDiskPath: "/data/assets/a.png", operation: "replace-file", originalSize: 45, state: "completed", before: [], plannedAfter: [] }] };
 }
+it("shows backup usage per task and rechecks existing backups before confirming deletion", async () => {
+  const { root, manager, kernel } = await setup();
+  const job = historyJob("20261114000100-job0001"), older = historyJob("20261114000100-job0002");
+  job.items[0].originalSize = 2048;
+  const entry = { name: `${job.id}-0.png`, isDir: false, updated: 0 };
+  vi.mocked(kernel.post).mockResolvedValue([entry]);
+  manager.journal.jobs = [job, older]; manager.onChange?.();
+  const histories = root.querySelectorAll<HTMLDetailsElement>(".syic-history details");
+  await vi.waitFor(() => expect(root.querySelector(".syic-backup-total")?.textContent).toBe("Total backups (est.): 2.0 KiB"));
+  expect(histories[0].querySelector("summary")?.textContent).toContain("Backups (est.): 2.0 KiB");
+  expect(histories[1].querySelector("summary")?.textContent).toContain("Backups (est.): 0 B");
+  histories[0].open = true; histories[0].dispatchEvent(new Event("toggle"));
+  vi.mocked(kernel.post).mockResolvedValueOnce([]);
+  await click("Delete task and backups", histories[0]);
+  await vi.waitFor(() => expect(document.querySelector(".syic-delete-estimate")?.textContent).toBe("Estimated space to free: 0 B"));
+});
 it("confirms single-task deletion and cancellation leaves the task untouched", async () => {
   const { root, manager } = await setup(); const job = historyJob("one"); manager.journal.jobs = [job]; manager.onChange?.();
   const scans = vi.mocked(scanDocument).mock.calls.length;

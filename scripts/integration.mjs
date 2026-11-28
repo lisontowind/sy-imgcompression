@@ -102,9 +102,17 @@ try {
   browser = await chromium.launch({ executablePath: edgePath, headless: true, args: ["--no-first-run"] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
   const pageErrors = []; page.on("pageerror", error => pageErrors.push(String(error)));
+  let compressionWorkers = 0;
+  page.on("worker", worker => { if (worker.url().endsWith("/compression.worker.js")) compressionWorkers++; });
   const referenceRequests = [];
   const apiRequests = [];
-  page.on("request", req => { if (req.url().startsWith(testOrigin + "/api/")) apiRequests.push(new URL(req.url()).pathname); });
+  page.on("request", req => {
+    if (!req.url().startsWith(testOrigin + "/api/")) return;
+    const endpoint = new URL(req.url()).pathname;
+    // History checks a private directory independently of the attachment scan.
+    if (endpoint === "/api/file/readDir" && req.postDataJSON()?.path === "/data/storage/petal/sy-imgcompression/backups") return;
+    apiRequests.push(endpoint);
+  });
   page.on("request", req => { if (/\/api\/asset\/(findAssetReferences|relinkAsset)$/.test(req.url())) referenceRequests.push(req.url()); });
   const external = [];
   page.on("request", req => { if (!req.url().startsWith(testOrigin) && !req.url().startsWith("blob:")) external.push(req.url()); });
@@ -196,10 +204,12 @@ try {
   });
   await check("offline WASM compression preview preserves alpha", async () => {
     const before = referenceRequests.length;
+    const workersBeforePreview = compressionWorkers;
     await page.getByRole("button", { name: "Preview", exact: true }).click();
     assert.equal(await page.locator(".syic-preview img").count(), 0);
     await page.getByRole("button", { name: "Generate compression preview", exact: true }).click();
     await page.locator(".syic-preview img").nth(1).waitFor({ timeout: 30000 });
+    assert.equal(compressionWorkers, workersBeforePreview + 1);
     const images = await page.locator(".syic-preview img").evaluateAll(async elements => {
       const result = [];
       for (const img of elements) {
@@ -273,12 +283,14 @@ try {
   });
   await check("compression overwrites only image bytes without workspace requests and preserves closed notebooks", async () => {
     const before = referenceRequests.length;
+    const workersBeforeApply = compressionWorkers;
     const started = performance.now(), apiStart = apiRequests.length;
     renameAPITimings = {}; measuringRename = true;
     await page.getByRole("button", { name: "Apply to selected attachments", exact: true }).click();
     await page.waitForFunction(() => document.querySelector(".syic-status")?.textContent?.startsWith("Completed"), { timeout: 30000 });
     const job = (await readJournal()).jobs[0];
     assert.equal(job.items[0].state, "completed");
+    assert.equal(compressionWorkers, workersBeforeApply, "applying an unchanged preview must reuse its output");
     await page.waitForFunction(() => !document.querySelector(".syic-actions button")?.disabled);
     measuringRename = false;
     metrics.compressSingle = { elapsedMs: Math.round(performance.now() - started), workspaceRequests: referenceRequests.length - before,
@@ -675,10 +687,14 @@ try {
     }
     const before = referenceRequests.length;
     const history = page.locator(`.syic-history > details[data-job-id="${selected.id}"]`);
+    const sizePattern = /\d+(?:\.\d+)? (?:B|KiB|MiB|GiB)/;
+    await expect(page.locator(".syic-backup-total")).toHaveText(new RegExp(`^Total backups \\(est\\.\\): ${sizePattern.source}$`));
+    await expect(history.locator(".syic-history-job-backup")).toHaveText(new RegExp(`Backups \\(est\\.\\): ${sizePattern.source}$`));
     await history.locator("summary").click();
     await history.getByRole("button", { name: "Delete task and backups", exact: true }).click();
     let confirmation = page.locator(".syic-delete-history");
     assert((await confirmation.textContent()).includes("can no longer be restored"));
+    await expect(confirmation.locator(".syic-delete-estimate")).toHaveText(new RegExp(`^Estimated space to free: ${sizePattern.source}$`));
     await page.screenshot({ path: path.join(testRoot, "history-delete-confirmation.png"), fullPage: true });
     await confirmation.getByRole("button", { name: "Cancel", exact: true }).click();
     assert.equal((await readJournal()).jobs.length, journal.jobs.length);

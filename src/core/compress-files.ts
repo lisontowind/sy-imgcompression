@@ -10,7 +10,10 @@ import { applyDocumentCopy } from "./document-references";
 
 export const BACKUP_ROOT = "/data/storage/petal/sy-imgcompression/backups/";
 const BATCH_FILES = 128, BATCH_OUTPUT_BYTES = 32 * 1024 * 1024;
-const skippable = new Set(["imageTooLarge", "attachmentTooLarge", "animatedImage", "unsupportedImage", "damagedImage", "compressionTimeout"]);
+const skippable = new Set([
+  "imageTooLarge", "attachmentTooLarge", "animatedImage", "unsupportedImage", "damagedImage", "compressionTimeout",
+  "invalidAssetPath", "blockedAsset", "sourceChanged", "readFailed",
+]);
 
 /** Restore only the bytes this job wrote; references are never read or changed. */
 export async function restoreFile(kernel: Kernel, item: JobItem, signal?: AbortSignal): Promise<void> {
@@ -34,7 +37,7 @@ export async function restoreFile(kernel: Kernel, item: JobItem, signal?: AbortS
 /** Stream sources/backups; bound encoded outputs while sharing journal checkpoints. */
 export async function compressFiles(kernel: Kernel, job: AssetJob, assets: AssetIdentity[], context: {
   readSource(asset: AssetIdentity): Promise<ArrayBuffer>;
-  encode(source: ArrayBuffer, options: CompressionOptions): Promise<CompressionResult>;
+  encode(source: ArrayBuffer, options: CompressionOptions, diskPath: string, sourceDigest: string): Promise<CompressionResult>;
   restore(items: JobItem[]): Promise<void>;
   mode?: QuickCompressionMode;
   save(): Promise<void>; checkCancelled(): void; progress(progress: Progress): void; signal?: AbortSignal;
@@ -55,19 +58,24 @@ export async function compressFiles(kernel: Kernel, job: AssetJob, assets: Asset
     // can leave some originals untouched; restoreFile recognises those hashes.
     if (replacements.length) await context.save();
     for (const { asset, item, bytes } of replacements) {
-      let writing = false;
+      let phase: "backup" | "source" | "write" = "backup";
       try {
         context.checkCancelled();
         if (await digest(await kernel.readFile(item.backupDiskPath!, context.signal)) !== item.sourceDigest) throw new UserError("writeVerificationFailed");
+        phase = "source";
         if (await digest(await kernel.readFile(asset.diskPath, context.signal)) !== item.sourceDigest) throw new UserError("sourceChanged", asset.path);
         progress(item, "writingImage"); context.checkCancelled();
-        writing = true; await kernel.putFile(asset.diskPath, bytes);
+        phase = "write"; await kernel.putFile(asset.diskPath, bytes);
         progress(item, "verifyingImage");
         if (await digest(await kernel.readFile(asset.diskPath)) !== item.targetDigest) throw new UserError("writeVerificationFailed");
         context.checkCancelled(); item.state = "completed";
       } catch (error) {
-        for (const entry of pending) if (entry.item.state === "applying") entry.item.state = "prepared";
         item.error = error instanceof UserError ? error.code : String(error);
+        if (phase === "source" && (item.error === "sourceChanged" || item.error === "readFailed") && error instanceof UserError) {
+          item.state = "skipped"; continue;
+        }
+        for (const entry of pending) if (entry.item.state === "applying") entry.item.state = "prepared";
+        const writing = phase === "write";
         item.state = writing ? "recovery-required" : "failed"; await context.save();
         if (writing) {
           try { await restoreFile(kernel, item); }
@@ -93,7 +101,7 @@ export async function compressFiles(kernel: Kernel, job: AssetJob, assets: Asset
       const source = await context.readSource(asset), info = inspectImage(source);
       item.sourceDigest = await digest(source); context.checkCancelled();
       if (asset.previewDigest && item.sourceDigest !== asset.previewDigest) throw new UserError("sourceChanged", asset.path);
-      const result = await context.encode(source.slice(0), item.compressionOptions!);
+      const result = await context.encode(source, item.compressionOptions!, asset.diskPath, item.sourceDigest);
       context.checkCancelled(); item.resultSize = result.bytes.byteLength;
       if (result.bytes.byteLength >= source.byteLength) { item.state = "skipped"; item.error = "noSavings"; continue; }
       const expectedFormat = item.compressionOptions!.format === "webp" ? "webp" : info.format;
@@ -115,7 +123,7 @@ export async function compressFiles(kernel: Kernel, job: AssetJob, assets: Asset
       item.state = "prepared"; pending.push({ asset, item, bytes: result.bytes }); outputBytes += result.bytes.byteLength;
     } catch (error) {
       item.error = error instanceof UserError ? error.code : String(error);
-      item.state = error instanceof UserError && skippable.has(error.code) ? "skipped" : "failed";
+      item.state = !item.backupDiskPath && error instanceof UserError && skippable.has(error.code) ? "skipped" : "failed";
       if (item.state === "skipped") continue;
       await context.save(); throw error;
     }

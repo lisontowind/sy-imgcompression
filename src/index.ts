@@ -158,10 +158,10 @@ export default class ImageCompressionPlugin extends Plugin {
       const job = await manager.run(doc, "compress", options, undefined, profile.mode);
       const item = job.items[0];
       showMessage(`${this.t("quickCompress")} · ${this.t(item.error || item.state)}${item.state === "completed" ? ` · ${formatSize(item.originalSize)} → ${formatSize(item.resultSize!)}` : ""}`, 7000);
+      if (item.state === "completed") await this.panel?.refreshExternal(job.documentId, item);
     } catch (error) { showMessage(this.t(error instanceof UserError ? error.code : "error"), 7000, "error"); }
     finally {
       this.quickBusy = false; this.quickController = undefined; if (manager.onProgress === progress) manager.onProgress = previous;
-      await this.panel?.refreshExternal();
     }
   }
   onunload(): void {

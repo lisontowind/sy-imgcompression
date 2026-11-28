@@ -10,6 +10,8 @@
   "deleteHistory": "删除任务及备份", "clearHistory": "清空全部历史及备份", "deleteHistoryTitle": "删除任务历史与备份",
   "deleteHistoryConfirm": "将删除 {count} 条任务记录及其插件原图备份。删除后，这些任务将无法恢复。",
   "deleteHistoryScope": "保留当前图片和文档引用。另存、重命名及旧版任务留在 assets 中的原图和结果附件、思源数据历史和快照不属于本次清理范围。",
+  "backupUsageReading": "正在估算备份占用…", "backupUsage": "备份占用（估算）{size}", "backupUsageTotal": "备份总占用（估算）{size}",
+  "deleteSpaceEstimate": "预计可释放空间 {size}",
   "deleteRecoveryWarning": "所选任务中有未完成恢复的项，删除会放弃这些任务的恢复数据。",
   "confirmDeleteHistory": "确认删除", "moreDeleteJobs": "另有 {count} 条任务", "deletingBackups": "正在删除插件备份与历史…",
   "historyDeleted": "任务历史及对应插件备份已删除。", "deletionPending": "删除尚未完成", "retryDeleteHistory": "继续删除",

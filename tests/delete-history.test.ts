@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { KernelError } from "../src/api";
 import { BACKUP_ROOT } from "../src/core/compress-files";
+import { estimateHistoryBackups } from "../src/core/delete-history";
 import { DEFAULT_COMPRESSION, JobManager } from "../src/core/jobs";
 import { AssetJob, DirectoryEntry, Journal, Kernel } from "../src/types";
 import { png } from "./fixtures";
@@ -36,6 +37,28 @@ function setup() {
   const manager = new JobManager(kernel, store);
   return { jobs, files, extraEntries, kernel, post, save, store, manager, saved: () => saved, missingDirectory: () => { missingDirectory = true; } };
 }
+
+describe("estimating the size of existing backups", () => {
+  it("counts an interrupted job's generated file and excludes missing backups and unrelated files", async () => {
+    const { jobs, kernel, files, post } = setup();
+    jobs[0].state = "interrupted";
+    delete jobs[0].items[0].backupDiskPath;
+    files.delete(jobs[1].items[0].backupDiskPath!);
+    files.set(BACKUP_ROOT + "unrelated.png", png());
+    const read = vi.spyOn(kernel, "readFile");
+    expect(await estimateHistoryBackups(kernel, jobs)).toEqual(new Map([[jobs[0].id, 100], [jobs[1].id, 0]]));
+    expect(post).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+  });
+  it("returns zero for a missing directory and leaves unsafe backup sizes unknown", async () => {
+    const { jobs, kernel, extraEntries, missingDirectory } = setup();
+    const name = jobs[0].items[0].backupDiskPath!.slice(BACKUP_ROOT.length);
+    extraEntries.push({ name, isDir: false, isSymlink: true, updated: 0 });
+    expect(await estimateHistoryBackups(kernel, jobs)).toEqual(new Map([[jobs[0].id, undefined], [jobs[1].id, 100]]));
+    missingDirectory();
+    expect(await estimateHistoryBackups(kernel, jobs)).toEqual(new Map([[jobs[0].id, 0], [jobs[1].id, 0]]));
+  });
+});
 
 describe("deleting plugin history and backups", () => {
   it("deletes only the selected job's own backup and preserves current images and other jobs", async () => {

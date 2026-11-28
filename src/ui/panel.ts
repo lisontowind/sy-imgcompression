@@ -5,7 +5,7 @@ import { assignRenamePaths, DEFAULT_RENAME, JobManager } from "../core/jobs";
 import { imageRename, utf8Length } from "../core/naming";
 import { assetURL, basename, isImageAttachment, isImageExtension } from "../core/paths";
 import { Translator } from "../i18n";
-import { AssetIdentity, CompressionOptions, CompressionProfile, DocumentAssets, JobKind, Kernel, PluginSettings, RenameOptions, UserError } from "../types";
+import { AssetIdentity, CompressionOptions, CompressionProfile, DocumentAssets, JobItem, JobKind, Kernel, PluginSettings, RenameOptions, UserError } from "../types";
 import { cloneOptions, cloneProfile, defaultProfile } from "../core/settings";
 import { outputDimensions, validateCompression } from "../compression/image-info";
 import { profileEditor, optionsText } from "./profile";
@@ -13,7 +13,18 @@ import { ChildPanel, originalImage, referenceViewer } from "./viewers";
 import { quickSettingsDialog } from "./quick-settings";
 import { element, formatSize, statsText } from "./common";
 import { findReferences } from "../core/references";
+import { estimateHistoryBackups } from "../core/delete-history";
 export { formatSize } from "./common";
+
+function totalBackupSize(usage?: ReadonlyMap<string, number | undefined>): number | undefined {
+  if (!usage) return;
+  let total = 0;
+  for (const bytes of usage.values()) {
+    if (bytes === undefined) return;
+    total += bytes;
+  }
+  return Number.isSafeInteger(total) ? total : undefined;
+}
 
 export class AttachmentPanel {
   private document?: DocumentAssets;
@@ -21,6 +32,7 @@ export class AttachmentPanel {
   private working = false;
   private deletingHistory = false;
   private scanController?: AbortController;
+  private pendingScan?: Promise<DocumentAssets>;
   private disposed = false;
   private profile = defaultProfile();
   private perImage = new Map<string, CompressionProfile>();
@@ -33,6 +45,9 @@ export class AttachmentPanel {
   private minBytes = 0;
   private historyLimit = 20;
   private historyEntries = new Map<string, { details: HTMLDetailsElement; key: string }>();
+  private backupUsage?: Map<string, number | undefined>;
+  private backupUsageController?: AbortController;
+  private backupTotal = element("span", "syic-note syic-backup-total");
   private listDisabled = new Map<HTMLInputElement | HTMLButtonElement, boolean>();
   private tabs = element("div", "syic-tabs");
   private controls = element("div", "syic-controls");
@@ -57,13 +72,27 @@ export class AttachmentPanel {
     root.append(this.tabs, this.controls, actions, this.status, this.summary, this.list,
       element("p", "syic-note", t("retained")), this.history);
     manager.onProgress = progress => this.message(`${t(progress.stage)} ${progress.done}/${progress.total} ${progress.path}`);
-    manager.onChange = () => { if (!this.disposed) { this.renderHistory(); this.updateButtons(); } };
+    manager.onChange = () => {
+      if (this.disposed) return;
+      if (!manager.busy) this.refreshBackupUsage();
+      this.renderHistory(); this.updateButtons();
+    };
+    this.refreshBackupUsage();
     this.renderTabs(); this.renderControls(); this.renderHistory(); this.updateButtons();
     if (manager.journal.jobs.some(job => job.state === "interrupted")) this.message(t("interruptedHint"));
   }
   async start(): Promise<void> { if (this.documentId) await this.scan(); else this.message(this.t("openDocument")); }
-  async refreshExternal(): Promise<void> { if (!this.disposed && !this.working && !this.manager.busy) await this.scan(); }
-  dispose(): void { this.disposed = true; this.scanController?.abort(); this.releasePreview(); this.manager.onProgress = undefined; this.manager.onChange = undefined; }
+  async refreshExternal(documentId: string, item: JobItem): Promise<void> {
+    await this.pendingScan?.catch(() => {});
+    if (this.disposed || !this.document) return;
+    const affected = item.operation === "document-references" ? this.documentId === documentId
+      : this.document.assets.some(asset => asset.path === item.oldPath && (!asset.diskPath || asset.diskPath === item.oldDiskPath));
+    if (affected) await this.scan(item);
+  }
+  dispose(): void {
+    this.disposed = true; this.scanController?.abort(); this.backupUsageController?.abort();
+    this.releasePreview(); this.manager.clearPreviewCache(); this.manager.onProgress = undefined; this.manager.onChange = undefined;
+  }
   private releasePreview(): void { this.child?.destroy(); this.child = undefined; this.previewChanged = undefined; }
   private childPanel(title: string, size?: { width: string; height: string }): ChildPanel {
     this.releasePreview();
@@ -349,16 +378,21 @@ export class AttachmentPanel {
     }
     this.history.querySelectorAll<HTMLButtonElement>("button").forEach(node => { node.disabled = busy || (node.classList.contains("syic-clear-history") && !this.manager.journal.jobs.length); });
   }
-  private async scan(): Promise<void> {
+  private async scan(change?: JobItem): Promise<void> {
     if (this.working || this.manager.busy) return;
     const controller = new AbortController(); this.scanController = controller;
-    this.working = true; this.document = undefined; this.perImage.clear(); this.releasePreview(); this.renderList(); this.message(this.t("scanning"));
+    const previous = change ? this.document : undefined;
+    this.working = true;
+    if (!previous) { this.document = undefined; this.perImage.clear(); this.renderList(); }
+    this.releasePreview(); this.updateButtons(); this.message(this.t("scanning"));
     try {
-      const scanned = await scanDocument(this.kernel, this.documentId, undefined, path => {
+      this.pendingScan = scanDocument(this.kernel, this.documentId, undefined, path => {
         this.message(`${this.t("scanning")} ${path}`);
       }, controller.signal);
+      const scanned = await this.pendingScan;
       if (this.disposed) return;
       if (controller.signal.aborted) throw new UserError("cancelled");
+      if (previous && change) this.keepScanSettings(previous, scanned, change);
       this.document = scanned;
       assignRenamePaths(scanned.assets, scanned.title, this.renameOptions);
       this.document.assets.forEach(asset => { if (!this.available(asset)) asset.selected = false; });
@@ -366,8 +400,26 @@ export class AttachmentPanel {
       this.message(this.t(scanned.stats?.count === 0 ? "noAttachments" : "ready"));
     } catch (error) { this.error(error); }
     finally {
-      this.scanController = undefined; this.working = false;
+      this.scanController = undefined; this.pendingScan = undefined; this.working = false;
       if (!this.disposed) { this.renderControls(); this.renderList(); this.updateButtons(); }
+    }
+  }
+  private keepScanSettings(previous: DocumentAssets, scanned: DocumentAssets, change: JobItem): void {
+    const oldAssets = new Map(previous.assets.map(asset => [asset.path, asset]));
+    const paths = new Set(scanned.assets.map(asset => asset.path));
+    const replaced = change.oldPath !== change.newPath && !paths.has(change.oldPath) && paths.has(change.newPath);
+    if (replaced) {
+      if (this.onlyPath === change.oldPath) this.onlyPath = change.newPath;
+      const profile = this.perImage.get(change.oldPath);
+      if (profile) this.perImage.set(change.newPath, profile);
+    }
+    for (const path of this.perImage.keys()) if (!paths.has(path)) this.perImage.delete(path);
+    for (const asset of scanned.assets) {
+      const before = oldAssets.get(replaced && asset.path === change.newPath ? change.oldPath : asset.path);
+      asset.selected = before?.selected ?? false;
+      asset.renameStem = before?.renameStem;
+      asset.newPath = before?.newPath;
+      if (asset.path !== change.oldPath && before?.diskPath === asset.diskPath) asset.previewDigest = before.previewDigest;
     }
   }
   private effective(asset: AssetIdentity): CompressionOptions { return cloneOptions(this.perImage.get(asset.path)?.options || this.options); }
@@ -463,10 +515,11 @@ export class AttachmentPanel {
     const controller = new AbortController(); this.scanController = controller;
     if (this.disposed) controller.abort();
     try {
-      const scanned = await scanDocument(this.kernel, this.documentId, undefined, undefined, controller.signal);
+      this.pendingScan = scanDocument(this.kernel, this.documentId, undefined, undefined, controller.signal);
+      const scanned = await this.pendingScan;
       if (!this.disposed) { this.document = scanned; assignRenamePaths(scanned.assets, scanned.title, this.renameOptions); scanned.assets.forEach(asset => { asset.selected = false; }); }
     } catch { this.document = undefined; this.message(this.t("refreshNeeded")); }
-    finally { this.scanController = undefined; this.working = false; if (!this.disposed) { this.renderList(); this.renderHistory(); this.updateButtons(); } }
+    finally { this.scanController = undefined; this.pendingScan = undefined; this.working = false; if (!this.disposed) { this.renderList(); this.renderHistory(); this.updateButtons(); } }
   }
   private confirmDeleteHistory(ids: string[]): void {
     if (this.working || this.manager.busy) return;
@@ -479,6 +532,9 @@ export class AttachmentPanel {
     for (const job of jobs.slice(0, 5)) list.append(element("li", "", `${job.documentTitle} · ${new Date(job.created).toLocaleString()}`));
     if (jobs.length > 5) list.append(element("li", "", this.t("moreDeleteJobs", { count: jobs.length - 5 })));
     panel.root.append(list, element("p", "syic-note", this.t("deleteHistoryScope")));
+    const estimate = element("p", "syic-delete-estimate", this.t("backupUsageReading"));
+    estimate.setAttribute("role", "status"); panel.root.append(estimate);
+    const controller = new AbortController(); panel.own(() => controller.abort());
     if (jobs.some(job => job.state === "interrupted" || job.items.some(item => ["applying", "recovery-required"].includes(item.state)))) {
       panel.root.append(element("p", "syic-note", this.t("deleteRecoveryWarning")));
     }
@@ -491,15 +547,40 @@ export class AttachmentPanel {
       catch (error) { this.error(error); }
       finally { this.working = this.deletingHistory = false; if (!this.disposed) { this.renderHistory(); this.updateButtons(); } }
     });
+    remove.disabled = true;
     remove.classList.add("syic-danger"); actions.append(cancel, remove); panel.root.append(actions);
+    const showEstimate = (usage?: Map<string, number | undefined>) => {
+      if (panel.closed) return;
+      estimate.textContent = this.t("deleteSpaceEstimate", { size: this.backupSizeText(totalBackupSize(usage)) });
+      remove.disabled = false;
+    };
+    void estimateHistoryBackups(this.kernel, jobs, controller.signal).then(showEstimate, () => showEstimate());
+  }
+  private refreshBackupUsage(): void {
+    this.backupUsageController?.abort();
+    const jobs = this.manager.journal.jobs;
+    if (!jobs.length) { this.backupUsageController = undefined; this.backupUsage = undefined; return; }
+    const controller = new AbortController(); this.backupUsageController = controller;
+    const showUsage = (usage?: Map<string, number | undefined>) => {
+      if (controller.signal.aborted) return;
+      this.backupUsageController = undefined; this.backupUsage = usage; this.renderHistory();
+    };
+    void estimateHistoryBackups(this.kernel, jobs, controller.signal).then(showUsage, () => showUsage());
+  }
+  private backupSizeText(bytes?: number): string {
+    return bytes === undefined ? this.t("unknownSize") : formatSize(bytes);
   }
   private renderHistory(): void {
     if (!this.history.querySelector("h3")) {
       const heading = element("div", "syic-history-heading");
       const clear = this.button(this.t("clearHistory"), () => this.confirmDeleteHistory(this.manager.journal.jobs.map(job => job.id)));
       clear.classList.add("syic-clear-history", "syic-danger");
-      heading.append(element("h3", "", this.t("history")), clear); this.history.append(heading);
+      heading.append(element("h3", "", this.t("history")), this.backupTotal, clear); this.history.append(heading);
     }
+    const totalSize = totalBackupSize(this.backupUsage);
+    this.backupTotal.hidden = !this.manager.journal.jobs.length;
+    this.backupTotal.textContent = totalSize === undefined && this.backupUsageController ? this.t("backupUsageReading")
+      : this.t("backupUsageTotal", { size: this.backupSizeText(totalSize) });
     this.history.querySelector<HTMLButtonElement>(".syic-clear-history")!.disabled = this.working || this.manager.busy || !this.manager.journal.jobs.length;
     const visible = new Set(this.manager.journal.jobs.slice(0, this.historyLimit).map(job => job.id));
     for (const [id, entry] of this.historyEntries) if (!visible.has(id)) { entry.details.remove(); this.historyEntries.delete(id); }
@@ -519,6 +600,7 @@ export class AttachmentPanel {
         entry.key = key;
         details.replaceChildren(element("summary", "", `${new Date(job.created).toLocaleString()} · ${job.documentTitle} · ${this.t(job.kind === "compress" ? "compress" : "rename")} · ${this.t(job.state)}`));
         if (job.deleting) details.querySelector("summary")!.textContent += ` · ${this.t("deletionPending")}`;
+        details.querySelector("summary")!.append(element("span", "syic-history-job-backup"));
         if (details.open) {
         for (const item of job.items) {
           const text = element("div", "syic-job-item", `${this.t(item.state)} · ${item.oldPath}\n${item.operation === "replace-file" ? this.t("inPlaceCompression") : `${job.kind === "compress" ? this.t(item.operation === "document-references" ? "mode-document" : "mode-workspace") + "\n" : ""}→ ${item.newPath || "—"}`}${item.backupDiskPath ? `\n${this.t("backup")}: ${item.backupDiskPath}` : ""}${item.error ? `\n${this.t(item.error)}` : ""}`); details.append(text);
@@ -536,6 +618,10 @@ export class AttachmentPanel {
         remove.classList.add("syic-danger"); remove.disabled = this.working || this.manager.busy; details.append(remove);
         }
       }
+      const backupSize = this.backupUsage?.get(job.id);
+      const backup = details.querySelector<HTMLElement>(".syic-history-job-backup")!;
+      backup.textContent = backupSize === undefined && this.backupUsageController ? ""
+        : ` · ${this.t("backupUsage", { size: this.backupSizeText(backupSize) })}`;
       const anchor = this.history.children[position++];
       if (anchor !== details) this.history.insertBefore(details, anchor || null);
     }

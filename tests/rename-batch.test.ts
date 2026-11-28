@@ -87,6 +87,24 @@ describe("compression copies and mixed tasks", () => {
     expect(kernel.requests.filter(request => request.body.mappings)).toHaveLength(0);
     await manager.restore(job); expect(job.state).toBe("restored");
   });
+  it("copies only WebP conversions whose sources and workspace references still match", async () => {
+    const { kernel, manager, document } = setup(4, { compress: async () => output(), cancel: () => {} });
+    const [, unreferenced, changed] = document.assets;
+    kernel.refs.delete(unreferenced.path);
+    const post = kernel.post.bind(kernel);
+    kernel.post = async <T>(endpoint: string, body: unknown): Promise<T> => {
+      const report = await post<T>(endpoint, body);
+      if (endpoint.endsWith("findAssetReferences")) kernel.files.set(changed.diskPath, png(8, 8));
+      return report;
+    };
+    const job = await manager.run(document, "compress", { ...DEFAULT_COMPRESSION, format: "webp" });
+    expect(job.state).toBe("completed");
+    expect(job.items.map(item => item.state)).toEqual(["completed", "skipped", "skipped", "completed"]);
+    expect(job.items.slice(1, 3).map(item => item.error)).toEqual(["noReferences", "sourceChanged"]);
+    expect(job.items.slice(1, 3).every(item => !kernel.files.has(item.newDiskPath))).toBe(true);
+    expect(kernel.writeCount).toBe(2);
+    expect(kernel.requests.filter(request => request.endpoint.endsWith("relinkAsset")).map(request => request.body.mappings.length)).toEqual([2, 2]);
+  });
   it("mixes original-format overwrites with WebP copies and recovers both", async () => {
     const compressor = { compress: vi.fn(async (_bytes: ArrayBuffer, options: any) => options.format === "webp" ? output()
       : { ...output(), bytes: png(), mime: "image/png", extension: ".png" }), cancel: vi.fn() };

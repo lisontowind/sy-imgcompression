@@ -19,6 +19,11 @@ export interface Compressor { compress(bytes: ArrayBuffer, options: CompressionO
 export const DEFAULT_COMPRESSION: CompressionOptions = { quality: 82, format: "original", maxWidth: 0, maxHeight: 0 };
 export const DEFAULT_RENAME: RenameOptions = { documentNameMaxBytes: 24 };
 const BATCH_FILES = 128;
+const MAX_PREVIEW_CACHE_BYTES = 16 * 1024 * 1024;
+
+function compressionKey(options: CompressionOptions): string {
+  return JSON.stringify([options.format, options.quality, options.maxWidth, options.maxHeight, options.resize?.mode, options.resize?.value]);
+}
 
 export function assignRenamePaths(assets: AssetIdentity[], _title: string, options: RenameOptions): void {
   for (const asset of assets) {
@@ -34,6 +39,7 @@ export class JobManager {
   busy = false;
   private cancelled = false;
   private previewController?: AbortController;
+  private cachedPreview?: { diskPath: string; sourceDigest: string; settings: string; result: CompressionResult };
   private jobController?: AbortController;
   private compressor: Compressor;
   onProgress?: (progress: Progress) => void;
@@ -60,19 +66,26 @@ export class JobManager {
   }
   private async save(): Promise<void> { await this.store.save(this.journal); this.onChange?.(); }
   cancel(): void { this.cancelled = true; this.previewController?.abort(); this.jobController?.abort(); this.compressor.cancel(); }
+  clearPreviewCache(): void { this.cachedPreview = undefined; }
   private checkCancelled(): void { if (this.cancelled) throw new UserError("cancelled"); }
   async preview(asset: AssetIdentity, options: CompressionOptions): Promise<{ source: ArrayBuffer; result: CompressionResult }> {
     if (this.busy) throw new UserError("busy");
     this.busy = true; this.cancelled = false;
+    this.clearPreviewCache();
     const controller = new AbortController(); this.previewController = controller;
     try {
-      validateCompression(options);
+      const settings = cloneOptions(options);
+      validateCompression(settings);
       const source = await this.readSource(asset, true, controller.signal);
       this.checkCancelled();
-      asset.previewDigest = await digest(source);
+      const sourceDigest = await digest(source);
+      asset.previewDigest = sourceDigest;
       this.checkCancelled();
-      const result = await this.compressor.compress(source.slice(0), cloneOptions(options));
+      const result = await this.compressor.compress(source.slice(0), settings);
       this.checkCancelled();
+      if (result.bytes.byteLength <= MAX_PREVIEW_CACHE_BYTES) {
+        this.cachedPreview = { diskPath: asset.diskPath, sourceDigest, settings: compressionKey(settings), result };
+      }
       return { source, result };
     } finally { this.previewController = undefined; this.busy = false; }
   }
@@ -107,7 +120,15 @@ export class JobManager {
           await compressFiles(this.kernel, job, assets, {
             save: () => this.save(), checkCancelled: () => this.checkCancelled(),
             restore: items => this.restoreItems(items, true), mode,
-            readSource: asset => this.readSource(asset, true), encode: (source, settings) => this.compressor.compress(source, settings),
+            readSource: asset => this.readSource(asset, true),
+            encode: async (source, settings, diskPath, sourceDigest) => {
+              const preview = this.cachedPreview;
+              if (preview?.diskPath === diskPath && preview.sourceDigest === sourceDigest && preview.settings === compressionKey(settings)) {
+                this.clearPreviewCache();
+                return preview.result;
+              }
+              return this.compressor.compress(source.slice(0), settings);
+            },
             progress: progress => this.onProgress?.(progress), signal: this.jobController?.signal,
           });
           job.state = "completed"; return job;

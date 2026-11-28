@@ -16,6 +16,11 @@ export const visibleReferences = (refs: JobItem["before"]) => refs.filter(ref =>
 export const batchUnsupported = (error: unknown): boolean => error instanceof KernelError
   && /(?:\[?path\]? (?:is )?required|unknown (?:field|parameter).*paths|unexpected.*paths)/i.test(error.message);
 
+function skipCopy(item: JobItem, reason: UserError): void {
+  item.error = reason.code;
+  item.state = "skipped";
+}
+
 /** Four fresh workspace requests, never sharing mutation or reference reports. */
 export async function applyBatch(kernel: Kernel, job: AssetJob, assets: Map<string, AssetIdentity>, items: JobItem[], context: BatchContext, outputs?: Map<string, ArrayBuffer>): Promise<boolean> {
   if (!items.length) { await context.save(); return true; }
@@ -32,12 +37,18 @@ export async function applyBatch(kernel: Kernel, job: AssetJob, assets: Map<stri
     for (const item of items) {
       context.checkCancelled();
       const asset = assets.get(item.oldPath)!, refs = baseline.get(item.oldPath)!;
-      if (!refs.length) throw new UserError("noReferences", item.oldPath);
-      if (asset.referencesLoaded !== false && referenceFingerprint(refs) !== referenceFingerprint(asset.references)) throw new UserError("sourceChanged", item.oldPath);
+      const reason = !refs.length ? "noReferences"
+        : asset.referencesLoaded !== false && referenceFingerprint(refs) !== referenceFingerprint(asset.references) ? "sourceChanged" : undefined;
+      if (reason) {
+        const error = new UserError(reason, item.oldPath);
+        if (!outputs) throw error;
+        skipCopy(item, error); continue;
+      }
       item.before = refs;
     }
     let copied = job.items.filter(item => ["completed", "skipped"].includes(item.state)).length;
     for (const item of items) {
+      if (item.state === "skipped") continue;
       context.checkCancelled();
       context.progress({ done: copied, total: job.items.length, path: item.oldPath, stage: "preparing" });
       validateFilename(basename(item.newPath)); item.newDiskPath = "/data/" + item.newPath;
@@ -51,10 +62,25 @@ export async function applyBatch(kernel: Kernel, job: AssetJob, assets: Map<stri
       item.targetDigest = output ? await digest(output) : item.sourceDigest;
       item.resultSize = bytes.byteLength;
       context.checkCancelled();
-      if (item.oldPath === item.newPath || await fileExists(kernel, item.newDiskPath)) throw new UserError("filenameConflict", item.newPath);
+      if (output) {
+        try {
+          if (await digest(await kernel.readFile(item.oldDiskPath, context.signal)) !== item.sourceDigest) throw new UserError("sourceChanged", item.oldPath);
+        } catch (error) {
+          if (!(error instanceof UserError) || !["sourceChanged", "readFailed"].includes(error.code)) throw error;
+          skipCopy(item, error); copied++; continue;
+        }
+      }
+      if (item.oldPath === item.newPath || await fileExists(kernel, item.newDiskPath)) {
+        const error = new UserError("filenameConflict", item.newPath);
+        if (!output) throw error;
+        skipCopy(item, error); copied++; continue;
+      }
+      context.checkCancelled();
       await kernel.putFile(item.newDiskPath, bytes); item.state = "prepared"; copied++;
     }
+    items = items.filter(item => item.state !== "skipped");
     await context.save();
+    if (!items.length) return true;
     for (const item of items) {
       context.checkCancelled();
       if (await digest(await kernel.readFile(item.oldDiskPath, context.signal)) !== item.sourceDigest) throw new UserError("sourceChanged", item.oldPath);
@@ -87,7 +113,7 @@ export async function applyBatch(kernel: Kernel, job: AssetJob, assets: Map<stri
   } catch (error) {
     const message = error instanceof UserError ? error.code : String(error);
     const applying = items.filter(item => ["applying", "completed"].includes(item.state));
-    for (const item of items) { item.error = message; item.state = applying.includes(item) ? "recovery-required" : "failed"; }
+    for (const item of items) if (item.state !== "skipped") { item.error = message; item.state = applying.includes(item) ? "recovery-required" : "failed"; }
     await context.save();
     if (applying.length) {
       try { await context.restore(applying.reverse()); }
