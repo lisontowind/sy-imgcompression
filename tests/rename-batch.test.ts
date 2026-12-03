@@ -9,6 +9,8 @@ import { png, webp, ref, report } from "./fixtures";
 class BatchKernel implements Kernel {
   files = new Map<string, ArrayBuffer>();
   refs = new Map<string, AssetReference[]>();
+  ocrTexts = new Map<string, string>();
+  ocrConflictSources = new Set<string>();
   requests: { endpoint: string; body: any }[] = [];
   partialFailure = false;
   unsupported = false;
@@ -19,14 +21,21 @@ class BatchKernel implements Kernel {
     const bytes = this.files.get(path); if (!bytes) throw new Error("missing " + path); return bytes.slice(0);
   }
   async putFile(path: string, bytes: ArrayBuffer): Promise<void> { this.writeCount++; this.files.set(path, bytes.slice(0)); }
+  ocrReference(path: string): AssetReference {
+    return { ...ref("", path), type: "ocr", path: "assets/ocr-texts.json", oldPath: path };
+  }
   async post<T>(endpoint: string, body: any): Promise<T> {
     this.requests.push({ endpoint, body: structuredClone(body) });
     if (endpoint.endsWith("readDir")) return [...this.files.keys()].filter(path => path.startsWith(body.path + "/")).map(path => ({ name: path.split("/").pop(), isDir: false })) as T;
     if (endpoint.endsWith("findAssetReferences")) {
       if (body.paths && this.unsupported) throw new KernelError(endpoint, undefined, "[path] is required");
       const paths: string[] = body.paths || [body.path];
-      const items = paths.map(path => ({ oldPath: path, newPath: "", ok: true, reason: "", updated: 0,
-        references: structuredClone(this.refs.get(decodeURIComponent(path)) || []) }));
+      const items = paths.map(path => {
+        const decoded = decodeURIComponent(path);
+        const references = structuredClone(this.refs.get(decoded) || []);
+        if (this.ocrTexts.has(decoded)) references.push(this.ocrReference(decoded));
+        return { oldPath: path, newPath: "", ok: true, reason: "", updated: 0, references };
+      });
       return { ...report(items.flatMap(item => item.references)), ...(body.paths ? { items } : {}), skippedNotebooks: this.incomplete ? ["encrypted"] : [] } as T;
     }
     if (endpoint.endsWith("relinkAsset")) {
@@ -35,15 +44,23 @@ class BatchKernel implements Kernel {
         const oldPath = decodeURIComponent(mapping.oldPath), newPath = decodeURIComponent(mapping.newPath);
         const refs = structuredClone(this.refs.get(oldPath) || []);
         const before = refs.map(reference => ({ ...reference, replacement: requestPath(newPath) }));
+        const sourceOCR = this.ocrTexts.get(oldPath), targetOCR = this.ocrTexts.get(newPath);
+        const conflict = sourceOCR !== undefined && (this.ocrConflictSources.has(oldPath) || (targetOCR !== undefined && targetOCR !== sourceOCR));
+        const reason = conflict ? "ocr_target_conflict" : "";
+        if (sourceOCR !== undefined) before.push({ ...this.ocrReference(oldPath), replacement: newPath, relinkable: !conflict, reason });
+        if (conflict) return { ...mapping, ok: false, reason, updated: 0, references: before };
         if (!body.dryRun) {
           const count = this.partialFailure ? 1 : refs.length;
           this.refs.set(oldPath, refs.slice(count));
           this.refs.set(newPath, [...(this.refs.get(newPath) || []), ...expectedAfter(before.slice(0, count), oldPath, newPath)]);
+          if (sourceOCR !== undefined) this.ocrTexts.set(newPath, sourceOCR);
           if (this.partialFailure) { this.partialFailure = false; throw new Error("connection lost after partial write"); }
         }
         return { oldPath: mapping.oldPath, newPath: mapping.newPath, ok: true, reason: "", updated: body.dryRun ? 0 : refs.length, references: before };
       });
-      return { ...report(items.flatMap(item => item.references)), ...(body.mappings ? { items } : {}), dryRun: body.dryRun } as T;
+      const response = { ...report(items.flatMap(item => item.references)), ...(body.mappings ? { items } : {}), dryRun: body.dryRun };
+      if (body.mappings && items.every(item => !item.ok)) throw new KernelError(endpoint, response, "all asset mappings failed", false, -1);
+      return response as T;
     }
     throw new Error(endpoint);
   }
@@ -86,6 +103,36 @@ describe("compression copies and mixed tasks", () => {
     expect(job.items.every(item => item.state === "completed")).toBe(true); expect(compressor.compress).toHaveBeenCalledTimes(2);
     expect(kernel.requests.filter(request => request.body.mappings)).toHaveLength(0);
     await manager.restore(job); expect(job.state).toBe("restored");
+  });
+  it.each(["preflight", "apply", "single apply", "legacy"])("retries a WebP OCR target conflict during %s without re-encoding", async mode => {
+    const compressor = { compress: vi.fn(async () => output()), cancel: vi.fn() };
+    const { kernel, manager, document } = setup(mode === "single apply" ? 1 : 2, compressor);
+    const [first] = document.assets;
+    kernel.ocrTexts.set(first.path, "source OCR");
+    kernel.unsupported = mode === "legacy";
+    const post = kernel.post.bind(kernel);
+    let abandoned = "";
+    kernel.post = async (endpoint, body: any) => {
+      if (endpoint.endsWith("relinkAsset") && !abandoned && body.dryRun === (mode === "preflight" || mode === "legacy")) {
+        const mapping = (body.mappings || [body]).find((entry: { oldPath: string }) => entry.oldPath === requestPath(first.path));
+        if (mapping) {
+          abandoned = decodeURIComponent(mapping.newPath);
+          kernel.ocrTexts.set(abandoned, "different WebP OCR");
+        }
+      }
+      return post(endpoint, body);
+    };
+    const job = await manager.run(document, "compress", { ...DEFAULT_COMPRESSION, format: "webp" });
+    expect(job.items.every(item => item.state === "completed" && item.newPath.endsWith(".webp"))).toBe(true);
+    expect(compressor.compress).toHaveBeenCalledTimes(document.assets.length);
+    expect(abandoned).toMatch(/\.webp$/);
+    expect(kernel.ocrTexts.get(abandoned)).toBe("different WebP OCR");
+    expect(kernel.ocrTexts.get(job.items[0].newPath)).toBe("source OCR");
+    expect(kernel.refs.get(abandoned)).toBeUndefined();
+    expect(kernel.writeCount).toBe(document.assets.length + 1);
+    await manager.restore(job);
+    expect(job.state).toBe("restored");
+    expect(kernel.refs.get(first.path)).toHaveLength(2);
   });
   it("copies only WebP conversions whose sources and workspace references still match", async () => {
     const { kernel, manager, document } = setup(4, { compress: async () => output(), cancel: () => {} });
@@ -142,10 +189,18 @@ describe("compression copies and mixed tasks", () => {
       else expect(manager.journal.jobs[0].items.every(item => item.state === "restored")).toBe(true);
     }
   });
-  it("splits 129 conversions into bounded groups", async () => {
-    const { kernel, manager, document } = setup(129, { compress: async () => output(), cancel: () => {} });
-    await manager.run(document, "compress", { ...DEFAULT_COMPRESSION, format: "webp" });
-    expect(kernel.requests.filter(request => request.body.mappings && request.body.dryRun).map(request => request.body.mappings.length)).toEqual([128, 1]);
+  it("writes existing OCR images last in each bounded WebP batch without extra scans", async () => {
+    const { kernel, manager, document } = setup(130, { compress: async () => output(), cancel: () => {} });
+    for (const index of [0, 2, 128]) kernel.ocrTexts.set(document.assets[index].path, `OCR ${index}`);
+    const putFile = vi.spyOn(kernel, "putFile");
+    const job = await manager.run(document, "compress", { ...DEFAULT_COMPRESSION, format: "webp" });
+    const items = job.items;
+    expect(items.every(item => item.state === "completed")).toBe(true);
+    expect(putFile.mock.calls.map(([path]) => path)).toEqual([
+      items[1], ...items.slice(3, 128), items[0], items[2], items[129], items[128],
+    ].map(item => item.newDiskPath));
+    expect(kernel.requests.filter(request => request.body.mappings && request.body.dryRun).map(request => request.body.mappings.length)).toEqual([128, 2]);
+    expect(kernel.requests.filter(request => /findAssetReferences|relinkAsset/.test(request.endpoint))).toHaveLength(8);
   });
 });
 
@@ -175,6 +230,67 @@ describe("batch image renaming", () => {
     const job = await manager.run(document, "rename", DEFAULT_RENAME);
     expect(job.items.every(item => item.state === "completed")).toBe(true);
     expect(kernel.requests.filter(request => request.body.mappings)).toHaveLength(0);
+  });
+  it.each(["partial batch", "whole batch", "old kernel"])("retries OCR target conflicts in a %s and restores the renamed references", async mode => {
+    const { kernel, manager, document } = setup();
+    const [first, second] = document.assets;
+    first.renameStem = "我的图 %";
+    const targets = ["assets/我的图 %-20261016000100-0000000.png", "assets/image-20261016000100-0000001.png"];
+    kernel.ocrTexts.set(first.path, "first source");
+    kernel.ocrTexts.set(targets[0], "first target");
+    if (mode === "whole batch") {
+      kernel.ocrTexts.set(second.path, "second source");
+      kernel.ocrTexts.set(targets[1], "second target");
+    }
+    kernel.unsupported = mode === "old kernel";
+    const job = await manager.run(document, "rename", DEFAULT_RENAME);
+    const [renamedFirst, renamedSecond] = job.items;
+    expect(job.items.map(item => item.state)).toEqual(["completed", "completed"]);
+    expect(renamedFirst.newPath).not.toBe(targets[0]);
+    expect(renamedFirst.newPath).toMatch(/^assets\/我的图 %-\d{14}-[a-z0-9]{7}\.png$/);
+    expect(renamedSecond.newPath === targets[1]).toBe(mode !== "whole batch");
+    expect(kernel.ocrTexts.get(targets[0])).toBe("first target");
+    expect(kernel.ocrTexts.get(renamedFirst.newPath)).toBe("first source");
+    expect(kernel.refs.get(targets[0])).toBeUndefined();
+    expect(kernel.refs.get(renamedFirst.newPath)).toHaveLength(2);
+    expect(kernel.writeCount).toBe(mode === "whole batch" ? 4 : 3);
+    expect(kernel.requests.filter(request => request.endpoint.endsWith("relinkAsset") && !request.body.dryRun)).toHaveLength(mode === "whole batch" ? 1 : 2);
+    await manager.restore(job);
+    expect(job.state).toBe("restored");
+    expect(kernel.refs.get(first.path)).toHaveLength(2);
+    expect(kernel.ocrTexts.get(first.path)).toBe("first source");
+  });
+  it("bounds OCR retries and migrates the rest of the batch", async () => {
+    const { kernel, manager, document } = setup();
+    const [blocked] = document.assets;
+    kernel.ocrTexts.set(blocked.path, "source");
+    kernel.ocrConflictSources.add(blocked.path);
+    const job = await manager.run(document, "rename", DEFAULT_RENAME);
+    expect(job.items.map(item => item.state)).toEqual(["skipped", "completed"]);
+    expect(job.items[0].error).toBe("ocrTargetConflict");
+    expect(kernel.refs.get(blocked.path)).toHaveLength(2);
+    expect(kernel.requests.filter(request => request.body.mappings && request.body.dryRun)).toHaveLength(4);
+    const applied = kernel.requests.find(request => request.body.mappings && !request.body.dryRun);
+    expect(applied?.body.mappings).toHaveLength(1);
+  });
+  it("blocks a batch when a non-OCR migration error accompanies an OCR conflict", async () => {
+    const { kernel, manager, document } = setup();
+    const [blocked] = document.assets;
+    kernel.ocrTexts.set(blocked.path, "source");
+    kernel.ocrConflictSources.add(blocked.path);
+    const post = kernel.post.bind(kernel);
+    kernel.post = async (endpoint, body: any) => {
+      const response: any = await post(endpoint, body);
+      if (body.mappings && body.dryRun) {
+        const unsupported = { ...ref(), relinkable: false, reason: "invalid_query" };
+        response.items[0].references.push(unsupported);
+        response.references.push(unsupported);
+      }
+      return response;
+    };
+    await expect(manager.run(document, "rename", DEFAULT_RENAME)).rejects.toThrow("unsupportedReference");
+    expect(kernel.requests.some(request => request.body.mappings && !request.body.dryRun)).toBe(false);
+    expect(kernel.writeCount).toBe(2);
   });
   it("blocks all copies when the workspace scan is incomplete", async () => {
     const { kernel, manager, document } = setup(); kernel.incomplete = true;

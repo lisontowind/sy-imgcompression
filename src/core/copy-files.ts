@@ -1,6 +1,7 @@
 import { applyBatch, BatchContext } from "./batch-operations";
 import { AssetIdentity, AssetJob, JobItem, Kernel, ReferenceReport } from "../types";
-import { assertComplete } from "./references";
+import { normalizeAssetURL } from "./paths";
+import { assertComplete, relinkCopy } from "./references";
 
 /** Adapt only a rejected read-only batch lookup. Never retry a mutation. */
 function singleRequests(kernel: Kernel): Kernel {
@@ -14,10 +15,17 @@ function singleRequests(kernel: Kernel): Kernel {
       const items: NonNullable<ReferenceReport["items"]> = [];
       let historyPath = "";
       for (const mapping of request.mappings || request.paths!.map(oldPath => ({ oldPath, newPath: "" }))) {
-        const report = await kernel.post<ReferenceReport>(endpoint, request.paths ? { path: mapping.oldPath }
-          : { ...mapping, dryRun: request.dryRun }, signal);
-        assertComplete(report); historyPath = report.historyPath || historyPath;
-        items.push({ ...mapping, ok: true, reason: "", references: report.references, updated: report.updated });
+        const oldPath = normalizeAssetURL(mapping.oldPath)!;
+        let report: ReferenceReport, ocrConflict = false;
+        if (request.paths) {
+          report = await kernel.post<ReferenceReport>(endpoint, { path: mapping.oldPath }, signal);
+          assertComplete(report);
+        } else {
+          ({ report, ocrConflict } = await relinkCopy(kernel, { oldPath, newPath: normalizeAssetURL(mapping.newPath)! }, !!request.dryRun, signal));
+        }
+        historyPath = report.historyPath || historyPath;
+        items.push({ ...mapping, ok: !ocrConflict, reason: ocrConflict ? "ocr_target_conflict" : "",
+          references: report.references.map(ref => ref.oldPath ? ref : { ...ref, oldPath }), updated: report.updated });
       }
       return { references: items.flatMap(item => item.references), items, skippedNotebooks: [],
         dryRun: !!request.dryRun, historyPath, updated: items.reduce((sum, item) => sum + item.updated, 0) } as T;

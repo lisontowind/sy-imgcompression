@@ -73,8 +73,12 @@ The ID and extension are added automatically. Names are kept in the current pane
 session; rescanning clears individual names.
 A complete terminal ID (14-digit timestamp and seven lowercase letters/digits) is
 retained; otherwise a new ID is generated. Already normalized images need no changes.
-PDF and other non-image files are excluded. Conflicting destinations are skipped,
-never overwritten. Save-a-copy compression uses `assets/image-<SiYuan ID>.<output extension>`.
+PDF and other non-image files are excluded. Existing destination files are preserved.
+When OCR records conflict during batch renaming or compression that updates all
+references, the plugin keeps the chosen name and output extension and retries with
+a fresh SiYuan ID up to three times. The rest of the batch can finish while an
+affected image is retried or skipped. Prepared copies remain in `assets` under SiYuan management.
+Save-a-copy compression uses `assets/image-<SiYuan ID>.<output extension>`.
 Old journals, including document-prefix renames, remain recoverable.
 
 Attachment lists resolve only the current document's files and database assets,
@@ -84,7 +88,9 @@ to size totals without being downloaded just to populate the list. Ambiguity and
 workspace completeness are still checked before applying any changes.
 
 Multi-image renaming uses the kernel's batch API for the baseline, dry run,
-migration and final verification: four workspace reference requests per batch.
+migration and final verification. A normal batch uses four workspace reference requests.
+Images with existing OCR records are written last within each batch to reduce the time
+available for automatic OCR to process their new copies. OCR retries run a fresh dry run.
 Files are copied and checked individually to keep image memory bounded. Destination
 conflicts are checked without repeatedly listing the whole attachment directory.
 Recovery checkpoints are saved by phase. Failure or cancellation verifies and attempts to

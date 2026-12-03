@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.12 — 2026-12-04
+
+- 批量重命名、转 WebP 及压缩另存并更新全部引用时，遇到目标 OCR 冲突会自动换名重试。其余图片继续处理，重试后仍有冲突的图片会单独跳过。
+- 已有 OCR 记录的图片在每批最后写入，缩短新附件被自动识别的时间。排序复用本批的引用扫描结果。
+- 保留原图和已有 OCR 文本。任务记录支持恢复已迁移且仍匹配的引用。
+
+Retry conflicting OCR destinations during batch renaming and workspace-wide compression.
+Write images with existing OCR records last in each batch and preserve both existing OCR results.
+
 ## 0.1.11 — 2026-11-29
 
 - 快捷压缩成功后保留主面板的勾选和逐图配置。另存结果取代旧附件时，设置随新附件保留。

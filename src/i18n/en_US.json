@@ -50,6 +50,7 @@
   "busy": "An attachment task is already running. Wait for it to finish.", "openDocument": "Open an editable document first.", "selectAssets": "Select at least one available attachment.",
   "invalidByteLimit": "The document prefix budget must be an integer between 1 and 120.", "invalidSequence": "Invalid attachment sequence.",
   "invalidFilename": "The resulting filename is invalid or exceeds 240 UTF-8 bytes.", "filenameConflict": "The destination exists or multiple images share the same target name. This item is blocked; existing files were not overwritten.",
+  "ocrTargetConflict": "OCR records could not be migrated safely after trying alternate names. This image was skipped.",
   "invalidAssetPath": "Unsupported or unsafe attachment path.", "incompleteScan": "The workspace scan is incomplete. Encrypted or unreadable notebooks must be resolved before applying changes.",
   "unavailableDatabase": "A native database definition is unavailable. Resolve it before applying changes.", "unsupportedReference": "A reference cannot be migrated safely.",
   "unsupportedKernel": "This SiYuan kernel does not provide the required complete-reference APIs. Update SiYuan; changes are disabled.",

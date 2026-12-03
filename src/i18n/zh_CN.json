@@ -50,6 +50,7 @@
   "busy": "已有附件任务正在运行，请等待任务结束。", "openDocument": "请先打开可编辑的文档。", "selectAssets": "请至少选择一个可处理的附件。",
   "invalidByteLimit": "文档名前缀长度预算必须是 1–120 之间的整数。", "invalidSequence": "附件序号无效。",
   "invalidFilename": "生成的文件名无效，或超过 240 个 UTF-8 字节。", "filenameConflict": "目标文件名已存在，或多张图片对应同一目标名称；该项已阻止，未覆盖已有文件。",
+  "ocrTargetConflict": "尝试更换目标名称后仍无法安全迁移 OCR 记录，已跳过此图片。",
   "invalidAssetPath": "附件路径不受支持或不安全。", "incompleteScan": "工作空间扫描不完整。请先处理加密或无法读取的笔记本，再应用修改。",
   "unavailableDatabase": "存在无法读取的原生数据库定义，请先修复后再应用修改。", "unsupportedReference": "存在无法安全迁移的引用。",
   "unsupportedKernel": "当前思源内核缺少完整附件引用接口，请更新思源；修改功能已禁用。",

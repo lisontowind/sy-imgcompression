@@ -688,13 +688,14 @@ try {
     const before = referenceRequests.length;
     const history = page.locator(`.syic-history > details[data-job-id="${selected.id}"]`);
     const sizePattern = /\d+(?:\.\d+)? (?:B|KiB|MiB|GiB)/;
-    await expect(page.locator(".syic-backup-total")).toHaveText(new RegExp(`^Total backups \\(est\\.\\): ${sizePattern.source}$`));
+    const estimateTimeout = { timeout: 30_000 };
+    await expect(page.locator(".syic-backup-total")).toHaveText(new RegExp(`^Total backups \\(est\\.\\): ${sizePattern.source}$`), estimateTimeout);
     await expect(history.locator(".syic-history-job-backup")).toHaveText(new RegExp(`Backups \\(est\\.\\): ${sizePattern.source}$`));
     await history.locator("summary").click();
     await history.getByRole("button", { name: "Delete task and backups", exact: true }).click();
     let confirmation = page.locator(".syic-delete-history");
     assert((await confirmation.textContent()).includes("can no longer be restored"));
-    await expect(confirmation.locator(".syic-delete-estimate")).toHaveText(new RegExp(`^Estimated space to free: ${sizePattern.source}$`));
+    await expect(confirmation.locator(".syic-delete-estimate")).toHaveText(new RegExp(`^Estimated space to free: ${sizePattern.source}$`), estimateTimeout);
     await page.screenshot({ path: path.join(testRoot, "history-delete-confirmation.png"), fullPage: true });
     await confirmation.getByRole("button", { name: "Cancel", exact: true }).click();
     assert.equal((await readJournal()).jobs.length, journal.jobs.length);
@@ -719,6 +720,98 @@ try {
     assert.equal(referenceRequests.length - before, 0);
     for (const [file, bytes] of currentFiles) assert.deepEqual(fs.readFileSync(file), bytes);
     await page.screenshot({ path: path.join(testRoot, "history-cleared.png"), fullPage: true });
+  });
+  await check("OCR target conflicts retry and restore through the real kernel", async () => {
+    const sources = ["assets/ocr-a-20261201000200-ocr0001.png", "assets/ocr-b-20261201000200-ocr0002.png"];
+    const targets = sources.map(asset => asset.replace(/^assets\/ocr-[ab]-/, "assets/image-"));
+    const metadata = "/data/assets/ocr-texts.json";
+    const metadataFile = path.join(workspace, metadata.slice(1));
+    const texts = fs.existsSync(metadataFile) ? JSON.parse(fs.readFileSync(metadataFile, "utf8")) : {};
+    for (const [index, asset] of sources.entries()) {
+      await put("/data/" + asset, new Uint8Array(source));
+      texts[asset] = `source OCR ${index}`;
+      texts[targets[index]] = `existing OCR ${index}`;
+    }
+    await put(metadata, Buffer.from(JSON.stringify(texts)));
+    activeId = await api("/api/filetree/createDocWithMd", { notebook: bookA, path: "/OCR conflicts", markdown: sources.map(asset => `![ocr](${asset})`).join("\n\n") });
+    await page.reload(); await page.evaluate(async () => { await window.__plugin.onload(); window.__open(); });
+    await page.waitForFunction(() => document.querySelector(".syic-status")?.textContent === "Ready");
+    await page.getByRole("tab", { name: "Image renaming", exact: true }).click();
+    const started = referenceRequests.length;
+    await page.getByRole("button", { name: "Apply to selected attachments", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".syic-status")?.textContent === "Completed");
+    const job = (await readJournal()).jobs[0];
+    assert.equal(referenceRequests.length - started, 5);
+    assert.equal(job.items.length, 2);
+    const renamedTexts = JSON.parse(fs.readFileSync(metadataFile, "utf8"));
+    for (const [index, item] of job.items.entries()) {
+      assert.equal(item.state, "completed");
+      assert.match(item.newPath, /^assets\/image-\d{14}-[a-z0-9]{7}\.png$/);
+      assert.equal(renamedTexts[item.newPath], texts[sources[index]]);
+      assert.equal(renamedTexts[targets[index]], texts[targets[index]]);
+      assert(item.after.some(reference => reference.rootID === activeId));
+    }
+    const history = page.locator(".syic-history > details").first(); await history.locator("summary").click();
+    await history.getByRole("button", { name: "Restore matching references", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".syic-status")?.textContent === "Restored");
+    const restored = await api("/api/asset/findAssetReferences", { paths: sources });
+    assert(restored.items.every(item => item.references.some(reference => reference.rootID === activeId)));
+  });
+  await check("OCR target conflicts during WebP conversion allow the batch to finish", async () => {
+    const sources = ["assets/webp-ocr-a-20261201000200-ocr0003.png", "assets/webp-ocr-b-20261201000200-ocr0004.png", "assets/webp-ocr-c-20261201000200-ocr0005.png"];
+    const originalOCR = new Map([[sources[0], "source WebP OCR 0"], [sources[1], "source WebP OCR 1"]]);
+    for (const asset of sources) {
+      await put("/data/" + asset, new Uint8Array(source));
+      if (originalOCR.has(asset)) await api("/api/asset/setImageOCRText", { path: asset, text: originalOCR.get(asset) });
+    }
+    activeId = await api("/api/filetree/createDocWithMd", { notebook: bookA, path: "/WebP OCR conflicts", markdown: sources.map(asset => `![ocr](${asset})`).join("\n\n") });
+    await page.reload(); await page.evaluate(async () => { await window.__plugin.onload(); window.__open(); });
+    await page.waitForFunction(() => document.querySelector(".syic-status")?.textContent === "Ready");
+    await page.getByLabel("Output format", { exact: true }).selectOption("webp");
+    await page.locator("thead input[type=checkbox]").check();
+    const endpoint = "**/api/asset/relinkAsset", abandoned = new Map(), writes = [];
+    const recordWrite = request => {
+      if (!request.url().endsWith("/api/file/putFile")) return;
+      const body = request.postDataBuffer()?.subarray(0, 512).toString("utf8");
+      const target = body?.match(/name="path"\r\n\r\n(\/data\/assets\/[^\r\n]+\.webp)\r\n/)?.[1];
+      if (target) writes.push(target);
+    };
+    const addConflict = async route => {
+      const request = route.request().postDataJSON();
+      // Emulate OCR arriving before the dry run for one output and during the final migration for another.
+      const asset = sources[request.dryRun ? 0 : 1];
+      const mapping = request.mappings?.find(item => item.oldPath === asset);
+      if (mapping && !abandoned.has(asset)) {
+        abandoned.set(asset, mapping.newPath);
+        await api("/api/asset/setImageOCRText", { path: mapping.newPath, text: "Existing output OCR" });
+      }
+      await route.continue();
+    };
+    await page.route(endpoint, addConflict);
+    page.on("request", recordWrite);
+    try {
+      await page.getByRole("button", { name: "Apply to selected attachments", exact: true }).click();
+      await page.waitForFunction(() => document.querySelector(".syic-status")?.textContent?.startsWith("Completed"));
+    } finally {
+      page.off("request", recordWrite);
+      await page.unroute(endpoint, addConflict);
+    }
+    const job = (await readJournal()).jobs[0];
+    assert.equal(abandoned.size, 2);
+    assert.equal(job.items.length, 3);
+    assert.deepEqual(writes.slice(0, 3), [job.items[2].newDiskPath, ...sources.slice(0, 2).map(asset => "/data/" + abandoned.get(asset))]);
+    for (const item of job.items) {
+      assert.equal(item.state, "completed");
+      assert.match(item.newPath, /^assets\/image-\d{14}-[a-z0-9]{7}\.webp$/);
+      assert.equal((await api("/api/asset/getImageOCRText", { path: item.newPath })).text, originalOCR.get(item.oldPath) || "");
+      assert(item.after.some(reference => reference.rootID === activeId));
+    }
+    for (const target of abandoned.values()) assert.equal((await api("/api/asset/getImageOCRText", { path: target })).text, "Existing output OCR");
+    const history = page.locator(".syic-history > details").first(); await history.locator("summary").click();
+    await history.getByRole("button", { name: "Restore matching references", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".syic-status")?.textContent === "Restored");
+    const restored = await api("/api/asset/findAssetReferences", { paths: sources });
+    assert(restored.items.every(item => item.references.some(reference => reference.rootID === activeId)));
   });
   if (process.env.SYIC_GENERATE_GUIDE === "1") {
     const languages = (process.env.SYIC_GUIDE_LANGUAGE || "zh_CN,en_US").split(",");

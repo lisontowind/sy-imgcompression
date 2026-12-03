@@ -5,9 +5,9 @@ import { AssetIdentity, AssetJob, CompressionOptions, CompressionResult, Documen
 import { imageRename, newNodeId, validateFilename } from "./naming";
 import { basename, isImageAttachment, isImageExtension } from "./paths";
 import { cloneOptions } from "./settings";
-import { assertNoUnexpectedReferences, digest, expectedAfter, findReferences, referenceFingerprint, relink } from "./references";
+import { assertNoUnexpectedReferences, digest, expectedAfter, findReferences, referenceFingerprint, relink, relinkCopy } from "./references";
 import { renameBatch } from "./rename-batch";
-import { BatchContext } from "./batch-operations";
+import { BatchContext, MAX_OCR_RETRIES, retryOCRTarget } from "./batch-operations";
 import { compressFiles, restoreFile } from "./compress-files";
 import { restoreBatch } from "./restore-batch";
 import { checkCancelled as checkSignal } from "./cancellation";
@@ -164,21 +164,28 @@ export class JobManager {
             if (!current.references.length) throw new UserError("noReferences", asset.path);
             if (asset.referencesLoaded !== false && referenceFingerprint(current.references) !== referenceFingerprint(asset.references)) throw new UserError("sourceChanged", asset.path);
             item.before = current.references;
-            this.checkCancelled();
-            // Check again immediately before writing; never overwrite an existing file.
-            if (await fileExists(this.kernel, item.newDiskPath)) throw new UserError("filenameConflict", item.newPath);
-            if (item.oldPath === item.newPath) throw new UserError("filenameConflict", item.newPath);
             item.targetDigest = item.sourceDigest;
-            item.state = "prepared"; await this.save();
+            for (let attempt = 0; ; attempt++) {
+              this.checkCancelled();
+              // Check again immediately before writing; never overwrite an existing file.
+              if (item.oldPath === item.newPath || await fileExists(this.kernel, item.newDiskPath)) throw new UserError("filenameConflict", item.newPath);
+              item.state = "prepared"; await this.save();
+              this.checkCancelled();
+              await this.kernel.putFile(item.newDiskPath, source);
+              if (await digest(await this.kernel.readFile(item.oldDiskPath, this.jobController?.signal)) !== item.sourceDigest) throw new UserError("sourceChanged", item.oldPath);
+              if (await digest(await this.kernel.readFile(item.newDiskPath, this.jobController?.signal)) !== item.targetDigest) throw new UserError("writeVerificationFailed");
+              this.onProgress?.({ done, total: assets.length, path: asset.path, stage: "checkingMigration" });
+              const dry = await relinkCopy(this.kernel, item, true, this.jobController?.signal);
+              if (referenceFingerprint(dry.report.references) !== referenceFingerprint(item.before)) throw new UserError("sourceChanged", item.oldPath);
+              if (!dry.ocrConflict) {
+                item.plannedAfter = expectedAfter(dry.report.references, item.oldPath, item.newPath);
+                break;
+              }
+              if (attempt < MAX_OCR_RETRIES && await retryOCRTarget(this.kernel, job, item, () => this.checkCancelled())) continue;
+              item.state = "skipped"; item.error = "ocrTargetConflict"; break;
+            }
             this.checkCancelled();
-            await this.kernel.putFile(item.newDiskPath, source);
-            if (await digest(await this.kernel.readFile(item.oldDiskPath, this.jobController?.signal)) !== item.sourceDigest) throw new UserError("sourceChanged", item.oldPath);
-            if (await digest(await this.kernel.readFile(item.newDiskPath, this.jobController?.signal)) !== item.targetDigest) throw new UserError("writeVerificationFailed");
-            this.onProgress?.({ done, total: assets.length, path: asset.path, stage: "checkingMigration" });
-            const dry = await relink(this.kernel, item.oldPath, item.newPath, true, this.jobController?.signal);
-            if (referenceFingerprint(dry.references) !== referenceFingerprint(item.before)) throw new UserError("sourceChanged", item.oldPath);
-            item.plannedAfter = expectedAfter(dry.references, item.oldPath, item.newPath);
-            this.checkCancelled();
+            if (item.state === "skipped") { await this.save(); done++; continue; }
             item.state = "applying"; await this.save();
             this.onProgress?.({ done, total: assets.length, path: asset.path, stage: "updatingReferences" });
             // Do not abort a mutation request: its result must be verified before retry or recovery.
